@@ -766,6 +766,67 @@ class TestEnvironmentHints:
         assert "Linux 6.8.0" in line
         assert "root" in line
 
+    @pytest.mark.parametrize(
+        "outbound_policy",
+        [pytest.param(object(), id="isolated"), pytest.param(None, id="unrestricted")],
+    )
+    def test_probe_remote_backend_forwards_one_complete_authority_generation(
+        self, monkeypatch, outbound_policy
+    ):
+        import agent.prompt_builder as _pb
+        import tools.terminal_tool as _tt
+
+        config = {
+            "docker_image": "python@sha256:probe",
+            "cwd": "/workspace",
+            "host_cwd": "/host/project",
+            "timeout": 47,
+            "container_cpu": 3,
+            "container_memory": 4096,
+            "container_disk": 8192,
+            "container_persistent": False,
+            "modal_mode": "direct",
+            "vercel_runtime": "node22",
+            "docker_volumes": ["/host/data:/data"],
+            "docker_mount_cwd_to_workspace": True,
+            "docker_forward_env": ["TOKEN"],
+            "docker_env": {"MODE": "probe"},
+            "docker_run_as_host_user": True,
+            "docker_extra_args": ["--read-only"],
+            "docker_network": False,
+            "docker_persist_across_processes": False,
+            "docker_orphan_reaper": False,
+            "_outbound_policy": outbound_policy,
+        }
+        config_reads = 0
+        created = {}
+
+        def _fake_get_env_config():
+            nonlocal config_reads
+            config_reads += 1
+            return config
+
+        class _FakeEnv:
+            def execute(self, cmd, timeout=None):
+                return {
+                    "returncode": 0,
+                    "output": "os=Linux\nkernel=6.8.0\nhome=/root\ncwd=/workspace\nuser=root\n",
+                }
+
+        def _fake_create_environment(**kwargs):
+            created.update(kwargs)
+            return _FakeEnv()
+
+        monkeypatch.setattr(_tt, "_get_env_config", _fake_get_env_config)
+        monkeypatch.setattr(_tt, "_create_environment", _fake_create_environment)
+        _pb._clear_backend_probe_cache()
+
+        assert _pb._probe_remote_backend("docker") is not None
+
+        assert config_reads == 1
+        assert created["outbound_policy"] is outbound_policy
+        assert created["container_config"] == _tt._project_container_config(config)
+
 
     def test_environment_hint_from_env_var_is_appended(self, monkeypatch):
         """HERMES_ENVIRONMENT_HINT lets an embedder describe the runtime env."""

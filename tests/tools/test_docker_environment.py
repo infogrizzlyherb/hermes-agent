@@ -1,6 +1,7 @@
 import logging
 from io import StringIO
 import subprocess
+import threading
 
 import pytest
 
@@ -949,6 +950,32 @@ def test_cleanup_on_env_with_no_container_id_does_not_raise(monkeypatch):
     env.cleanup()
 
 
+def test_cleanup_clears_identity_with_monotonic_generation(monkeypatch):
+    env = docker_env.DockerEnvironment.__new__(docker_env.DockerEnvironment)
+    env._outbound_lock = threading.RLock()
+    env._container_id = "isolated-cid"
+    env._container_generation = 7
+    env._persist_across_processes = False
+    env._persistent = False
+    env._workspace_dir = None
+    env._home_dir = None
+    env._docker_exe = "/usr/bin/docker"
+
+    monkeypatch.setattr(threading, "Thread", _FakeThread)
+    monkeypatch.setattr(
+        docker_env.subprocess,
+        "run",
+        lambda cmd, **kwargs: subprocess.CompletedProcess(cmd, 0, "", ""),
+    )
+
+    env.cleanup()
+
+    assert env.snapshot_outbound_isolation_identity() == docker_env.OutboundExecutionIdentity(
+        container_id=None,
+        generation=8,
+    )
+
+
 # ── Orphan reaper (issue #20561) ──────────────────────────────────
 
 
@@ -1282,3 +1309,164 @@ def test_execute_does_not_recover_on_ordinary_failure(monkeypatch):
     result = env.execute("badcmd")
     assert result.get("returncode") == 127
     assert "command not found" in result.get("output", "")
+
+
+def test_isolated_execute_revalidates_and_attests_while_holding_identity_lock(
+    monkeypatch,
+):
+    """The live policy and container proof must cover the actual docker exec."""
+    env = docker_env.DockerEnvironment.__new__(docker_env.DockerEnvironment)
+    env._outbound_lock = threading.RLock()
+    env._outbound_policy = type("Policy", (), {"policy_digest": "bound-digest"})()
+    env.outbound_execution_receipt = None
+    env._persist_across_processes = False
+    events = []
+
+    def _require_policy(*, expected_policy_digest=None):
+        assert expected_policy_digest == "bound-digest"
+        assert env._outbound_lock._is_owned()
+        events.append("policy")
+        return env._outbound_policy
+
+    receipt = object()
+
+    def _attest(policy):
+        assert policy is env._outbound_policy
+        assert env._outbound_lock._is_owned()
+        events.append("attest")
+        return receipt
+
+    def _execute(self, command, cwd="", **kwargs):
+        acquired = []
+
+        def _compete_for_identity_lock():
+            got_lock = env._outbound_lock.acquire(blocking=False)
+            acquired.append(got_lock)
+            if got_lock:
+                env._outbound_lock.release()
+
+        competitor = threading.Thread(target=_compete_for_identity_lock)
+        competitor.start()
+        competitor.join()
+        assert acquired == [False], "identity lock must cover actual command execution"
+        events.append("execute")
+        return {"output": "ok", "returncode": 0}
+
+    monkeypatch.setattr(docker_env, "require_isolated_environment", _require_policy)
+    monkeypatch.setattr(env, "attest_outbound_isolation", _attest)
+    monkeypatch.setattr(docker_env.BaseEnvironment, "execute", _execute)
+
+    assert env.execute("echo ok") == {"output": "ok", "returncode": 0}
+    assert events == ["policy", "attest", "execute"]
+    assert env.outbound_execution_receipt is receipt
+
+
+def test_isolated_direct_run_bash_requires_existing_identity_lock(monkeypatch):
+    env = docker_env.DockerEnvironment.__new__(docker_env.DockerEnvironment)
+    env._outbound_lock = threading.RLock()
+    env._outbound_policy = object()
+    env._container_id = "isolated-cid"
+    env._docker_exe = "/usr/bin/docker"
+    env._init_env_args = []
+
+    monkeypatch.setattr(
+        docker_env,
+        "_popen_bash",
+        lambda *args, **kwargs: pytest.fail("docker exec must not start without authority lock"),
+    )
+
+    with pytest.raises(docker_env.OutboundExecutionIsolationError):
+        env._run_bash("echo bypass")
+
+
+def test_isolated_recovery_advances_generation_and_relabels_fresh_container(
+    monkeypatch,
+):
+    env = docker_env.DockerEnvironment.__new__(docker_env.DockerEnvironment)
+    env._outbound_lock = threading.RLock()
+    env._container_id = "old-cid"
+    env._container_generation = 1
+    env._outbound_policy = object()
+    env._labels = {
+        "hermes-agent": "1",
+        "hermes-task-id": "task",
+        "hermes-profile": "default",
+        "hermes-egress": "off",
+        docker_env.GENERATION_LABEL: "1",
+    }
+    env._image = "registry.example/hermes@sha256:" + ("a" * 64)
+    env._image_uses_s6_init = False
+    env._all_run_args = ["--network=none"]
+    env._container_name = "old-name"
+    env._docker_exe = "/usr/bin/docker"
+    env.cwd = "/workspace"
+    env._snapshot_ready = True
+    env.init_session = lambda: None
+    env._revalidate_and_attest_outbound_isolation_locked = lambda: None
+    commands = []
+
+    def _run(cmd, **kwargs):
+        commands.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, "new-cid\n", "")
+
+    monkeypatch.setattr(docker_env.subprocess, "run", _run)
+
+    assert env._recreate_container() is True
+    assert env.snapshot_outbound_isolation_identity() == docker_env.OutboundExecutionIdentity(
+        container_id="new-cid",
+        generation=3,
+    )
+    run_cmd = next(cmd for cmd in commands if cmd[1:3] == ["run", "-d"])
+    assert f"{docker_env.GENERATION_LABEL}=3" in run_cmd
+    assert env._labels[docker_env.GENERATION_LABEL] == "3"
+
+
+def test_isolated_recovery_reattests_before_reinitializing_session(monkeypatch):
+    env = docker_env.DockerEnvironment.__new__(docker_env.DockerEnvironment)
+    env._outbound_lock = threading.RLock()
+    env._container_id = "old-cid"
+    env._container_generation = 1
+    env._outbound_policy = object()
+    env._labels = {docker_env.GENERATION_LABEL: "1"}
+    env._image = "pinned-image"
+    env._image_uses_s6_init = False
+    env._all_run_args = ["--network=none"]
+    env._container_name = "old-name"
+    env._docker_exe = "/usr/bin/docker"
+    env.cwd = "/workspace"
+    env._snapshot_ready = True
+    events = []
+
+    def _reattest():
+        assert env._outbound_lock._is_owned()
+        events.append("attest")
+
+    env._revalidate_and_attest_outbound_isolation_locked = _reattest
+    env.init_session = lambda: events.append("init")
+    monkeypatch.setattr(
+        docker_env.subprocess,
+        "run",
+        lambda cmd, **kwargs: subprocess.CompletedProcess(cmd, 0, "new-cid\n", ""),
+    )
+
+    assert env._recreate_container() is True
+    assert events == ["attest", "init"]
+
+
+def test_isolated_cleanup_waits_for_identity_lock_before_teardown():
+    env = docker_env.DockerEnvironment.__new__(docker_env.DockerEnvironment)
+    env._outbound_lock = threading.RLock()
+    entered_cleanup = threading.Event()
+    env._cleanup_locked = lambda **_kwargs: entered_cleanup.set()
+
+    env._outbound_lock.acquire()
+    cleaner = threading.Thread(target=env.cleanup)
+    cleaner.start()
+    try:
+        assert not entered_cleanup.wait(0.1)
+    finally:
+        env._outbound_lock.release()
+
+    cleaner.join(timeout=1)
+    assert not cleaner.is_alive()
+    assert entered_cleanup.is_set()

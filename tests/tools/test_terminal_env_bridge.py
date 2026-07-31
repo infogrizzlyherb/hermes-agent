@@ -1,16 +1,9 @@
-"""Regression tests for the terminal config → env fallback bridge.
+"""Regression tests for immutable terminal config/environment snapshots.
 
-``terminal_tool._get_env_config()`` reads all settings from TERMINAL_* env
-vars, which the CLI / gateway / TUI-PTY launchers bridge from config.yaml at
-startup. Processes that skip every launcher bridge (``hermes serve`` and the
-Desktop app's in-process agents, the desktop cron ticker, ACP) used to fall
-back silently to the local backend even when config.yaml selected
-``terminal.backend: docker`` — commands the user intended to sandbox ran on
-the host (#63141 / #54449 / #61115 / #65696).
-
-``_ensure_terminal_env_bridged()`` closes that hole at the chokepoint: when
-TERMINAL_ENV is unset, backfill TERMINAL_* from config.yaml before the
-local default applies. An explicitly-set TERMINAL_ENV always wins.
+Processes that skip launcher bridges must still consume ``terminal.*`` from
+``config.yaml``.  The terminal chokepoint therefore projects one read-only
+config generation into a copied environment; it must never mutate
+``os.environ`` or leave a reusable process-global bridge generation behind.
 """
 
 import os
@@ -23,8 +16,7 @@ from hermes_constants import get_hermes_home
 
 @pytest.fixture(autouse=True)
 def _reset_bridge_state(monkeypatch):
-    """Each test starts with an un-attempted bridge and no TERMINAL_ENV."""
-    monkeypatch.setattr(terminal_tool, "_terminal_config_bridge_attempted", False)
+    """Each test starts without explicit terminal environment overrides."""
     monkeypatch.delenv("TERMINAL_ENV", raising=False)
     monkeypatch.delenv("TERMINAL_CWD", raising=False)
     monkeypatch.delenv("TERMINAL_DOCKER_IMAGE", raising=False)
@@ -39,9 +31,8 @@ def _write_config(text: str) -> None:
     (home / "config.yaml").write_text(text)
 
 
-def test_unset_terminal_env_backfills_backend_from_config():
-    """The core #63141 fix: config's docker backend reaches _get_env_config
-    even when no launcher bridged TERMINAL_ENV into this process."""
+def test_unset_terminal_env_projects_backend_without_global_mutation():
+    """Config reaches the snapshot without becoming process-global state."""
     _write_config(
         "terminal:\n"
         "  backend: docker\n"
@@ -52,7 +43,7 @@ def test_unset_terminal_env_backfills_backend_from_config():
 
     assert config["env_type"] == "docker"
     assert config["docker_image"] == "custom/image:1"
-    assert os.environ.get("TERMINAL_ENV") == "docker"
+    assert os.environ.get("TERMINAL_ENV") is None
 
 
 def test_explicit_terminal_env_wins_over_config(monkeypatch):
@@ -66,23 +57,27 @@ def test_explicit_terminal_env_wins_over_config(monkeypatch):
     assert config["env_type"] == "local"
 
 
-def test_bridge_only_attempted_once(monkeypatch):
-    """The config load runs at most once per process when TERMINAL_ENV stays
-    unset (e.g. empty config) — later calls skip the bridge entirely."""
+def test_each_snapshot_loads_exactly_one_config_generation(monkeypatch):
+    """Each snapshot gets one fresh generation rather than a global cache bit."""
     calls = []
 
     import hermes_cli.config as config_mod
 
-    real = config_mod.apply_terminal_config_to_env
+    real = config_mod.load_config_readonly
 
     def _counting(*a, **k):
         calls.append(1)
         return real(*a, **k)
 
-    monkeypatch.setattr(config_mod, "apply_terminal_config_to_env", _counting)
+    monkeypatch.setattr(config_mod, "load_config_readonly", _counting)
     _write_config("{}\n")
 
     terminal_tool._get_env_config()
     terminal_tool._get_env_config()
 
-    assert len(calls) == 1
+    assert len(calls) == 2
+
+
+def test_process_global_terminal_bridge_is_not_exposed():
+    assert not hasattr(terminal_tool, "_ensure_terminal_env_bridged")
+    assert not hasattr(terminal_tool, "_terminal_config_bridge_attempted")
