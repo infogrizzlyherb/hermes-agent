@@ -457,6 +457,10 @@ class BaseEnvironment(ABC):
     # Snapshot creation timeout (override for slow cold-starts).
     _snapshot_timeout: int = 30
 
+    # Concrete isolated backends override this stable identity. Unknown/local
+    # backends deliberately remain untrusted when isolated mode is active.
+    _outbound_execution_backend: str | None = None
+
     def get_temp_dir(self) -> str:
         """Return the backend temp directory used for session artifacts.
 
@@ -1100,6 +1104,21 @@ class BaseEnvironment(ABC):
         """
         pass
 
+    def _guard_outbound_execution(self) -> None:
+        """Revalidate the config/backend binding before any command effect."""
+
+        from tools.outbound_execution import validate_environment_policy_binding
+
+        validate_environment_policy_binding(
+            self._outbound_execution_backend,
+            getattr(self, "_outbound_policy", None),
+        )
+
+    def authorize_outbound_execution(self) -> None:
+        """Public pre-spawn guard for execution paths not implemented by execute()."""
+
+        self._guard_outbound_execution()
+
     # ------------------------------------------------------------------
     # Unified execute()
     # ------------------------------------------------------------------
@@ -1125,6 +1144,7 @@ class BaseEnvironment(ABC):
         the patch engine, code-execution RPC reads, log reads — MUST leave
         it False: truncating those corrupts data, not just display.
         """
+        self.authorize_outbound_execution()
         self._before_execute()
 
         exec_command, sudo_stdin = self._prepare_command(command)

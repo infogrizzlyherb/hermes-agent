@@ -2021,6 +2021,10 @@ DEFAULT_CONFIG = {
 
     # Pre-exec security scanning via tirith
     "security": {
+        # Arbitrary terminal/execute_code egress boundary. ``unrestricted``
+        # preserves historical behavior. ``isolated`` requires an attested,
+        # digest-pinned Docker container with NetworkMode=none.
+        "outbound_execution": {"mode": "unrestricted"},
         "allow_private_urls": False,  # Allow requests to private/internal IPs (for OpenWrt, proxies, VPNs)
         "redact_secrets": True,
         "tirith_enabled": True,

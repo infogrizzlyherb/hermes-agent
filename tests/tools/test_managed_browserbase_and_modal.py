@@ -272,6 +272,7 @@ def test_terminal_tool_respects_direct_modal_mode_without_falling_back_to_manage
                         "modal_mode": "direct",
                     },
                     task_id="task-modal-direct-only",
+                    outbound_policy=None,
                 )
 
 

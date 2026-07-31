@@ -948,6 +948,7 @@ def _get_file_ops(task_id: str = "default") -> ShellFileOperations:
         _resolve_container_task_id,
         _is_unusable_container_cwd,
         _CONTAINER_BACKENDS,
+        _UNRESOLVED_OUTBOUND_POLICY,
     )
     import time
 
@@ -1041,20 +1042,11 @@ def _get_file_ops(task_id: str = "default") -> ShellFileOperations:
                 cwd = config["cwd"]
             logger.info("Creating new %s environment for task %s...", env_type, task_id[:8])
 
+            from tools.terminal_tool import _project_container_config
+
             container_config = None
             if env_type in {"docker", "singularity", "modal", "daytona", "vercel_sandbox"}:
-                container_config = {
-                    "container_cpu": config.get("container_cpu", 1),
-                    "container_memory": config.get("container_memory", 5120),
-                    "container_disk": config.get("container_disk", 51200),
-                    "container_persistent": config.get("container_persistent", True),
-                    "vercel_runtime": config.get("vercel_runtime", ""),
-                    "docker_volumes": config.get("docker_volumes", []),
-                    "docker_mount_cwd_to_workspace": config.get("docker_mount_cwd_to_workspace", False),
-                    "docker_forward_env": config.get("docker_forward_env", []),
-                    "docker_run_as_host_user": config.get("docker_run_as_host_user", False),
-                    "docker_network": config.get("docker_network", True),
-                }
+                container_config = _project_container_config(config)
 
             ssh_config = None
             if env_type == "ssh":
@@ -1082,6 +1074,9 @@ def _get_file_ops(task_id: str = "default") -> ShellFileOperations:
                 local_config=local_config,
                 task_id=task_id,
                 host_cwd=config.get("host_cwd"),
+                outbound_policy=config.get(
+                    "_outbound_policy", _UNRESOLVED_OUTBOUND_POLICY
+                ),
             )
 
             with _env_lock:

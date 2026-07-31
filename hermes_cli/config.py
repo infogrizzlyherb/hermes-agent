@@ -3235,9 +3235,13 @@ def apply_terminal_config_to_env(
     """
     target = os.environ if env is None else env
 
-    raw_config = read_raw_config()
-    file_has_terminal_config = isinstance(raw_config.get("terminal"), dict)
-    should_override = file_has_terminal_config if override is None else override
+    if override is None:
+        raw_config = read_raw_config()
+        should_override = isinstance(raw_config.get("terminal"), dict)
+    else:
+        # A caller that already selected the override policy can bridge a
+        # previously loaded config snapshot without reopening config.yaml.
+        should_override = override
 
     cfg = config if config is not None else load_config_readonly()
     terminal_cfg = cfg.get("terminal", {}) if isinstance(cfg, dict) else {}

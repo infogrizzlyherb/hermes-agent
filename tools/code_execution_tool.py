@@ -726,7 +726,8 @@ def _get_or_create_env(task_id: str):
         _active_environments, _env_lock, _create_environment,
         _get_env_config, _last_activity, _start_cleanup_thread,
         _creation_locks, _creation_locks_lock, _task_env_overrides,
-        _resolve_container_task_id,
+        _project_container_config, _resolve_container_task_id,
+        _UNRESOLVED_OUTBOUND_POLICY,
     )
 
     effective_task_id = _resolve_container_task_id(task_id)
@@ -768,16 +769,7 @@ def _get_or_create_env(task_id: str):
 
         container_config = None
         if env_type in {"docker", "singularity", "modal", "daytona", "vercel_sandbox"}:
-            container_config = {
-                "container_cpu": config.get("container_cpu", 1),
-                "container_memory": config.get("container_memory", 5120),
-                "container_disk": config.get("container_disk", 51200),
-                "container_persistent": config.get("container_persistent", True),
-                "vercel_runtime": config.get("vercel_runtime", ""),
-                "docker_volumes": config.get("docker_volumes", []),
-                "docker_run_as_host_user": config.get("docker_run_as_host_user", False),
-                "docker_network": config.get("docker_network", True),
-            }
+            container_config = _project_container_config(config)
 
         ssh_config = None
         if env_type == "ssh":
@@ -807,6 +799,9 @@ def _get_or_create_env(task_id: str):
             local_config=local_config,
             task_id=effective_task_id,
             host_cwd=config.get("host_cwd"),
+            outbound_policy=config.get(
+                "_outbound_policy", _UNRESOLVED_OUTBOUND_POLICY
+            ),
         )
 
         with _env_lock:

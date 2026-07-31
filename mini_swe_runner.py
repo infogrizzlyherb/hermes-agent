@@ -134,20 +134,80 @@ def create_environment(
     Returns:
         Environment instance with execute() and cleanup() methods
     """
-    if env_type == "local":
-        from tools.environments.local import LocalEnvironment
-        return LocalEnvironment(cwd=cwd, timeout=timeout)
-    
-    elif env_type == "docker":
-        from tools.environments.docker import DockerEnvironment
-        return DockerEnvironment(image=image, cwd=cwd, timeout=timeout, **kwargs)
-    
-    elif env_type == "modal":
-        from tools.environments.modal import ModalEnvironment
-        return ModalEnvironment(image=image, cwd=cwd, timeout=timeout, **kwargs)
-    
-    else:
+    if env_type not in {"local", "docker", "modal"}:
         raise ValueError(f"Unknown environment type: {env_type}. Use 'local', 'docker', or 'modal'")
+
+    from tools.terminal_tool import (
+        _create_environment,
+        _get_env_config,
+        _project_container_config,
+    )
+
+    config = _get_env_config()
+    task_id = kwargs.pop("task_id", "default")
+    host_cwd = kwargs.pop("host_cwd", config.get("host_cwd"))
+
+    container_config = None
+    if env_type in {"docker", "modal"}:
+        container_config = _project_container_config(config)
+    if env_type == "docker":
+        docker_options = {
+            "cpu": "container_cpu",
+            "memory": "container_memory",
+            "disk": "container_disk",
+            "persistent_filesystem": "container_persistent",
+            "volumes": "docker_volumes",
+            "forward_env": "docker_forward_env",
+            "env": "docker_env",
+            "network": "docker_network",
+            "auto_mount_cwd": "docker_mount_cwd_to_workspace",
+            "run_as_host_user": "docker_run_as_host_user",
+            "extra_args": "docker_extra_args",
+            "persist_across_processes": "docker_persist_across_processes",
+            "orphan_reaper": "docker_orphan_reaper",
+        }
+        for option, config_key in docker_options.items():
+            if option in kwargs:
+                container_config[config_key] = kwargs.pop(option)
+    elif env_type == "modal":
+        if "persistent_filesystem" in kwargs:
+            container_config["container_persistent"] = kwargs.pop(
+                "persistent_filesystem"
+            )
+        modal_options = kwargs.pop("modal_sandbox_kwargs", {})
+        if not isinstance(modal_options, dict):
+            raise TypeError("modal_sandbox_kwargs must be a dict")
+        modal_option_keys = {
+            "cpu": "container_cpu",
+            "memory": "container_memory",
+            "ephemeral_disk": "container_disk",
+        }
+        unsupported_modal = set(modal_options) - set(modal_option_keys)
+        if unsupported_modal:
+            unexpected = ", ".join(sorted(unsupported_modal))
+            raise TypeError(f"Unsupported modal sandbox options: {unexpected}")
+        for option, value in modal_options.items():
+            container_config[modal_option_keys[option]] = value
+
+    if kwargs:
+        unexpected = ", ".join(sorted(kwargs))
+        raise TypeError(f"Unsupported environment options: {unexpected}")
+
+    local_config = None
+    if env_type == "local":
+        local_config = {"persistent": config.get("local_persistent", False)}
+
+    return _create_environment(
+        env_type=env_type,
+        image=image,
+        cwd=cwd,
+        timeout=timeout,
+        container_config=container_config,
+        local_config=local_config,
+        task_id=task_id,
+        host_cwd=host_cwd,
+        outbound_policy=config["_outbound_policy"],
+    )
 
 
 # ============================================================================

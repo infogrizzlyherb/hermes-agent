@@ -13,6 +13,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import uuid
 from pathlib import Path
 from typing import Optional
@@ -21,6 +22,17 @@ from tools.environments.base import BaseEnvironment, _popen_bash
 from tools.environments.local import (
     _HERMES_PROVIDER_ENV_BLOCKLIST,
     _is_hermes_internal_secret,
+)
+from tools.outbound_execution import (
+    GENERATION_LABEL,
+    IMAGE_LABEL,
+    POLICY_LABEL,
+    PROFILE_LABEL,
+    OutboundExecutionIdentity,
+    OutboundExecutionIsolationError,
+    OutboundExecutionPolicy,
+    OutboundExecutionReceipt,
+    require_isolated_environment,
 )
 
 logger = logging.getLogger(__name__)
@@ -689,7 +701,7 @@ _storage_opt_ok: Optional[bool] = None  # cached result across instances
 _cgroup_limits_ok: Optional[bool] = None  # cached result across instances
 
 
-def _cgroup_limits_available(image: str) -> bool:
+def _cgroup_limits_available(image: str, *, network: bool = True) -> bool:
     """Probe whether cgroup resource limits work in this environment.
 
     Tests ``--cpus``, ``--memory`` and ``--pids-limit`` together by spawning
@@ -715,10 +727,11 @@ def _cgroup_limits_available(image: str) -> bool:
         return False
 
     try:
+        network_args = [] if network else ["--network=none"]
         result = subprocess.run(
-            [docker_exe, "run", "--rm",
+            [docker_exe, "run", "--rm", *network_args,
              "--cpus", "0.5", "--memory", "64m", "--pids-limit", "32",
-             image, "sleep", "0"],
+             "--entrypoint", "sleep", image, "0"],
             capture_output=True,
             text=True, encoding='utf-8', errors='replace',
             timeout=60,
@@ -820,6 +833,8 @@ class DockerEnvironment(BaseEnvironment):
     across container restarts.
     """
 
+    _outbound_execution_backend = "docker"
+
     def __init__(
         self,
         image: str,
@@ -839,7 +854,62 @@ class DockerEnvironment(BaseEnvironment):
         run_as_host_user: bool = False,
         extra_args: list = None,
         persist_across_processes: bool = True,
+        orphan_reaper: bool = False,
+        outbound_policy: OutboundExecutionPolicy | None = None,
     ):
+        if outbound_policy is not None:
+            if image != outbound_policy.image_ref:
+                raise OutboundExecutionIsolationError("isolated Docker image mismatch")
+            if network is not False:
+                raise OutboundExecutionIsolationError("isolated Docker requires network=False")
+            if tuple(extra_args or ()) != outbound_policy.docker_extra_args:
+                raise OutboundExecutionIsolationError("isolated Docker extra args mismatch")
+            if tuple(volumes or ()) != outbound_policy.docker_volumes:
+                raise OutboundExecutionIsolationError("isolated Docker forbids host mounts")
+            if persistent_filesystem is not outbound_policy.container_persistent:
+                raise OutboundExecutionIsolationError(
+                    "isolated Docker persistence config mismatch"
+                )
+            if auto_mount_cwd is not outbound_policy.docker_mount_cwd_to_workspace:
+                raise OutboundExecutionIsolationError("isolated Docker forbids host mounts")
+            if persist_across_processes is not False:
+                raise OutboundExecutionIsolationError(
+                    "isolated Docker forbids cross-process persistence"
+                )
+            if run_as_host_user is not outbound_policy.docker_run_as_host_user:
+                raise OutboundExecutionIsolationError(
+                    "isolated Docker forbids host-user overrides"
+                )
+            if forward_env is not None and (
+                not isinstance(forward_env, list) or not all(
+                    isinstance(item, str) for item in forward_env
+                )
+            ):
+                raise OutboundExecutionIsolationError(
+                    "isolated Docker forward-env config is malformed"
+                )
+            if tuple(forward_env or ()) != outbound_policy.docker_forward_env:
+                raise OutboundExecutionIsolationError(
+                    "isolated Docker forbids host environment forwarding"
+                )
+            if env is not None and (
+                not isinstance(env, dict) or not all(
+                    isinstance(key, str) and isinstance(value, str)
+                    for key, value in env.items()
+                )
+            ):
+                raise OutboundExecutionIsolationError(
+                    "isolated Docker environment config is malformed"
+                )
+            normalized_env = tuple(sorted((env or {}).items()))
+            if normalized_env != outbound_policy.docker_env:
+                raise OutboundExecutionIsolationError(
+                    "isolated Docker forbids configured environment variables"
+                )
+            if orphan_reaper is not outbound_policy.docker_orphan_reaper:
+                raise OutboundExecutionIsolationError(
+                    "isolated Docker orphan-reaper config mismatch"
+                )
         if cwd == "~":
             cwd = "/root"
         super().__init__(cwd=cwd, timeout=timeout)
@@ -848,12 +918,16 @@ class DockerEnvironment(BaseEnvironment):
         self._task_id = task_id
         self._forward_env = _normalize_forward_env_names(forward_env)
         self._env = _normalize_env_dict(env)
+        self._outbound_lock = threading.RLock()
         self._container_id: Optional[str] = None
+        self._container_generation = 0
         self._labels: dict[str, str] = {}
         self._image: str = ""
         self._container_name: str = ""
         self._image_uses_s6_init: bool = False
         self._all_run_args: list[str] = []
+        self._outbound_policy = outbound_policy
+        self.outbound_execution_receipt: OutboundExecutionReceipt | None = None
         logger.info(f"DockerEnvironment volumes: {volumes}")
         # Ensure volumes is a list (config.yaml could be malformed)
         if volumes is not None and not isinstance(volumes, list):
@@ -868,11 +942,11 @@ class DockerEnvironment(BaseEnvironment):
         # e.g. unprivileged LXCs). The probe runs once per process and is
         # cached host-wide.
         resource_args = []
-        if cpu > 0 and _cgroup_limits_available(image):
+        if cpu > 0 and _cgroup_limits_available(image, network=network):
             resource_args.extend(["--cpus", str(cpu)])
-        if memory > 0 and _cgroup_limits_available(image):
+        if memory > 0 and _cgroup_limits_available(image, network=network):
             resource_args.extend(["--memory", f"{memory}m"])
-        if _cgroup_limits_available(image):
+        if _cgroup_limits_available(image, network=network):
             resource_args.extend(["--pids-limit", _DEFAULT_PIDS_LIMIT])
         if disk > 0 and sys.platform != "darwin":
             if self._storage_opt_supported():
@@ -949,93 +1023,98 @@ class DockerEnvironment(BaseEnvironment):
         elif workspace_explicitly_mounted:
             logger.debug("Skipping docker cwd mount: /workspace already mounted by user config")
 
-        # Mount credential files (OAuth tokens, etc.) declared by skills.
-        # Read-only so the container can authenticate but not modify host creds.
-        try:
-            from tools.credential_files import (
-                get_credential_file_mounts,
-                get_skills_directory_mount,
-                get_cache_directory_mounts,
-            )
-
-            for mount_entry in get_credential_file_mounts():
-                src = Path(mount_entry["host_path"])
-                if src.is_dir():
-                    # Docker-in-Docker: Docker auto-created the source path as
-                    # a directory when it didn't exist on the host.  Mounting a
-                    # directory over a file destination causes exit 125.
-                    logger.warning(
-                        "Docker: skipping credential mount — source is a directory "
-                        "(likely Docker-in-Docker auto-creation): %s",
-                        src,
-                    )
-                    continue
-                if not src.is_file():
-                    logger.warning(
-                        "Docker: skipping credential mount — source not found: %s", src,
-                    )
-                    continue
-                volume_args.extend([
-                    "-v",
-                    f"{mount_entry['host_path']}:{mount_entry['container_path']}:ro",
-                ])
-                logger.info(
-                    "Docker: mounting credential %s -> %s",
-                    mount_entry["host_path"],
-                    mount_entry["container_path"],
+        if outbound_policy is None:
+            # Mount credential files (OAuth tokens, etc.) declared by skills.
+            # Read-only so the container can authenticate but not modify host creds.
+            try:
+                from tools.credential_files import (
+                    get_cache_directory_mounts,
+                    get_credential_file_mounts,
+                    get_skills_directory_mount,
                 )
 
-            # Mount skill directories (local + external) so skill
-            # scripts/templates are available inside the container.
-            for skills_mount in get_skills_directory_mount():
-                src = Path(skills_mount["host_path"])
-                if not src.is_dir():
-                    logger.warning(
-                        "Docker: skipping skills mount — source is not a directory: %s",
-                        src,
+                for mount_entry in get_credential_file_mounts():
+                    src = Path(mount_entry["host_path"])
+                    if src.is_dir():
+                        # Docker-in-Docker: Docker auto-created the source path as
+                        # a directory when it didn't exist on the host.  Mounting a
+                        # directory over a file destination causes exit 125.
+                        logger.warning(
+                            "Docker: skipping credential mount — source is a directory "
+                            "(likely Docker-in-Docker auto-creation): %s",
+                            src,
+                        )
+                        continue
+                    if not src.is_file():
+                        logger.warning(
+                            "Docker: skipping credential mount — source not found: %s", src,
+                        )
+                        continue
+                    volume_args.extend([
+                        "-v",
+                        f"{mount_entry['host_path']}:{mount_entry['container_path']}:ro",
+                    ])
+                    logger.info(
+                        "Docker: mounting credential %s -> %s",
+                        mount_entry["host_path"],
+                        mount_entry["container_path"],
                     )
-                    continue
-                volume_args.extend([
-                    "-v",
-                    f"{skills_mount['host_path']}:{skills_mount['container_path']}:ro",
-                ])
-                logger.info(
-                    "Docker: mounting skills dir %s -> %s",
-                    skills_mount["host_path"],
-                    skills_mount["container_path"],
-                )
 
-            # Mount host-side cache directories (documents, images, audio,
-            # screenshots) so the agent can access uploaded files and other
-            # cached media from inside the container.  Read-only — the
-            # container reads these but the host gateway manages writes.
-            for cache_mount in get_cache_directory_mounts():
-                src = Path(cache_mount["host_path"])
-                if not src.is_dir():
-                    logger.warning(
-                        "Docker: skipping cache mount — source is not a directory: %s",
-                        src,
+                # Mount skill directories (local + external) so skill
+                # scripts/templates are available inside the container.
+                for skills_mount in get_skills_directory_mount():
+                    src = Path(skills_mount["host_path"])
+                    if not src.is_dir():
+                        logger.warning(
+                            "Docker: skipping skills mount — source is not a directory: %s",
+                            src,
+                        )
+                        continue
+                    volume_args.extend([
+                        "-v",
+                        f"{skills_mount['host_path']}:{skills_mount['container_path']}:ro",
+                    ])
+                    logger.info(
+                        "Docker: mounting skills dir %s -> %s",
+                        skills_mount["host_path"],
+                        skills_mount["container_path"],
                     )
-                    continue
-                volume_args.extend([
-                    "-v",
-                    f"{cache_mount['host_path']}:{cache_mount['container_path']}:ro",
-                ])
-                logger.info(
-                    "Docker: mounting cache dir %s -> %s",
-                    cache_mount["host_path"],
-                    cache_mount["container_path"],
-                )
-        except Exception as e:
-            logger.debug("Docker: could not load credential file mounts: %s", e)
+
+                # Mount host-side cache directories (documents, images, audio,
+                # screenshots) so the agent can access uploaded files and other
+                # cached media from inside the container.  Read-only — the
+                # container reads these but the host gateway manages writes.
+                for cache_mount in get_cache_directory_mounts():
+                    src = Path(cache_mount["host_path"])
+                    if not src.is_dir():
+                        logger.warning(
+                            "Docker: skipping cache mount — source is not a directory: %s",
+                            src,
+                        )
+                        continue
+                    volume_args.extend([
+                        "-v",
+                        f"{cache_mount['host_path']}:{cache_mount['container_path']}:ro",
+                    ])
+                    logger.info(
+                        "Docker: mounting cache dir %s -> %s",
+                        cache_mount["host_path"],
+                        cache_mount["container_path"],
+                    )
+            except Exception as e:
+                logger.debug("Docker: could not load credential file mounts: %s", e)
 
         # Egress credential-injection proxy (iron-proxy) — when configured,
         # mount the CA cert into the sandbox and set HTTPS_PROXY + CA-bundle
         # env vars so outbound traffic routes through the host-side proxy.
         # The sandbox receives PROXY tokens instead of real API keys.
-        egress_volume_args, egress_env_overrides, egress_host_args = (
-            _egress_proxy_args_for_docker()
-        )
+        if outbound_policy is None:
+            egress_volume_args, egress_env_overrides, egress_host_args = (
+                _egress_proxy_args_for_docker()
+            )
+        else:
+            volume_args = []
+            egress_volume_args, egress_env_overrides, egress_host_args = [], {}, []
         egress_label = _egress_reuse_fingerprint(
             egress_volume_args, egress_env_overrides, egress_host_args,
         )
@@ -1317,6 +1396,13 @@ class DockerEnvironment(BaseEnvironment):
             "--label", f"hermes-profile={profile_name}",
             "--label", f"{_EGRESS_LABEL_KEY}={egress_label}",
         ]
+        next_generation = self._container_generation + 1
+        if outbound_policy is not None:
+            label_args.extend([
+                "--label", f"{POLICY_LABEL}={outbound_policy.policy_digest}",
+                "--label", f"{IMAGE_LABEL}={outbound_policy.image_digest}",
+                "--label", f"{GENERATION_LABEL}={next_generation}",
+            ])
         # Save args for container recreation on "No such container" recovery.
         self._image = image
         self._container_name = container_name
@@ -1329,6 +1415,12 @@ class DockerEnvironment(BaseEnvironment):
             "hermes-profile": profile_name,
             _EGRESS_LABEL_KEY: egress_label,
         }
+        if outbound_policy is not None:
+            self._labels.update({
+                POLICY_LABEL: outbound_policy.policy_digest,
+                IMAGE_LABEL: outbound_policy.image_digest,
+                GENERATION_LABEL: str(next_generation),
+            })
 
         # Cross-process container reuse (issue #20561 — docs claim "ONE long-lived
         # container shared across sessions").  If a prior Hermes process
@@ -1387,7 +1479,7 @@ class DockerEnvironment(BaseEnvironment):
                     existing = None
             if existing is not None:
                 container_id, state = existing
-                self._container_id = container_id
+                self._set_container_identity(container_id)
                 if state != "running":
                     try:
                         subprocess.run(
@@ -1404,7 +1496,7 @@ class DockerEnvironment(BaseEnvironment):
                             "%s — falling back to a fresh container.",
                             container_id[:12], state, e,
                         )
-                        self._container_id = None
+                        self._set_container_identity(None)
                 if self._container_id:
                     logger.info(
                         "Reusing container %s (task=%s, profile=%s, prior state=%s)",
@@ -1455,7 +1547,7 @@ class DockerEnvironment(BaseEnvironment):
                     stdin=subprocess.DEVNULL,
                 )
                 raise
-            self._container_id = result.stdout.strip()
+            self._set_container_identity(result.stdout.strip())
             logger.info(f"Started container {container_name} ({self._container_id[:12]})")
 
         # Build the init-time env forwarding args (used only by init_session
@@ -1464,7 +1556,156 @@ class DockerEnvironment(BaseEnvironment):
         self._init_env_args = self._build_init_env_args()
 
         # Initialize session snapshot inside the container
-        self.init_session()
+        if outbound_policy is None:
+            self.init_session()
+        else:
+            with self._outbound_lock:
+                self._revalidate_and_attest_outbound_isolation_locked()
+                self.init_session()
+
+    def _set_container_identity(self, container_id: str | None) -> None:
+        """Advance the in-process container authority generation."""
+        if container_id is not None and (
+            not isinstance(container_id, str) or not container_id.strip()
+        ):
+            raise OutboundExecutionIsolationError("invalid Docker container identity")
+        with self._outbound_lock:
+            self._container_generation += 1
+            self._container_id = container_id.strip() if container_id is not None else None
+
+    def snapshot_outbound_isolation_identity(self) -> OutboundExecutionIdentity:
+        with self._outbound_lock:
+            return OutboundExecutionIdentity(
+                container_id=self._container_id,
+                generation=self._container_generation,
+            )
+
+    def attest_outbound_isolation(
+        self, policy: OutboundExecutionPolicy
+    ) -> OutboundExecutionReceipt:
+        """Inspect the exact current container and attest its isolated posture."""
+        with self._outbound_lock:
+            if policy != self._outbound_policy:
+                raise OutboundExecutionIsolationError("Docker outbound policy mismatch")
+            container_id = self._container_id
+            generation = self._container_generation
+            if not container_id or generation <= 0:
+                raise OutboundExecutionIsolationError("Docker container has no live identity")
+            try:
+                result = subprocess.run(
+                    [self._docker_exe, "inspect", container_id],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=15,
+                    check=True,
+                    stdin=subprocess.DEVNULL,
+                )
+                payload = json.loads(result.stdout)
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError,
+                    json.JSONDecodeError) as exc:
+                raise OutboundExecutionIsolationError(
+                    "Docker live isolation inspection failed"
+                ) from exc
+            if not isinstance(payload, list) or len(payload) != 1:
+                raise OutboundExecutionIsolationError("invalid Docker inspect payload")
+            inspected = payload[0]
+            if not isinstance(inspected, dict) or inspected.get("Id") != container_id:
+                raise OutboundExecutionIsolationError("Docker inspect identity mismatch")
+            state = inspected.get("State")
+            host = inspected.get("HostConfig")
+            config = inspected.get("Config")
+            if not isinstance(state, dict) or state.get("Running") is not True:
+                raise OutboundExecutionIsolationError("Docker container is not running")
+            if not isinstance(host, dict) or host.get("NetworkMode") != "none":
+                raise OutboundExecutionIsolationError("Docker container is not air-gapped")
+            binds = host.get("Binds")
+            if not isinstance(binds, list) or binds:
+                raise OutboundExecutionIsolationError(
+                    "Docker container has invalid host bind mounts"
+                )
+            mounts = inspected.get("Mounts")
+            if not isinstance(mounts, list):
+                raise OutboundExecutionIsolationError(
+                    "Docker container mount state is malformed"
+                )
+            mount_destinations: set[str] = set()
+            for mount in mounts:
+                if not isinstance(mount, dict):
+                    raise OutboundExecutionIsolationError(
+                        "Docker container mount entry is malformed"
+                    )
+                mount_type = mount.get("Type")
+                source = mount.get("Source")
+                destination = mount.get("Destination")
+                if (
+                    mount_type != "tmpfs"
+                    or source != ""
+                    or not isinstance(destination, str)
+                    or not destination.startswith("/")
+                    or destination in mount_destinations
+                ):
+                    raise OutboundExecutionIsolationError(
+                        "Docker container has a non-tmpfs host mount"
+                    )
+                mount_destinations.add(destination)
+            if not isinstance(config, dict) or config.get("Image") != policy.image_ref:
+                raise OutboundExecutionIsolationError("Docker image reference drifted")
+            image_id = inspected.get("Image")
+            if not isinstance(image_id, str) or not image_id.strip():
+                raise OutboundExecutionIsolationError("Docker image identity is missing")
+            labels = config.get("Labels")
+            expected_inspect_labels = {
+                POLICY_LABEL: policy.policy_digest,
+                IMAGE_LABEL: policy.image_digest,
+                PROFILE_LABEL: _sanitize_label_value(policy.profile),
+                GENERATION_LABEL: str(generation),
+            }
+            if not isinstance(labels, dict) or any(
+                labels.get(key) != value for key, value in expected_inspect_labels.items()
+            ):
+                raise OutboundExecutionIsolationError("Docker isolation labels drifted")
+            receipt_labels = dict(expected_inspect_labels)
+            receipt_labels[PROFILE_LABEL] = policy.profile
+            return OutboundExecutionReceipt.create(
+                policy=policy,
+                container_id=container_id,
+                generation=generation,
+                image_digest=labels.get(IMAGE_LABEL),
+                network_mode="none",
+                labels=receipt_labels,
+            )
+
+    def _revalidate_and_attest_outbound_isolation_locked(
+        self,
+    ) -> OutboundExecutionReceipt:
+        """Refresh policy and live-container proof while identity is locked."""
+        policy = self._outbound_policy
+        if policy is None:
+            raise OutboundExecutionIsolationError("Docker outbound policy is missing")
+        active_policy = require_isolated_environment(
+            expected_policy_digest=policy.policy_digest
+        )
+        if active_policy != policy:
+            raise OutboundExecutionIsolationError("Docker outbound policy mismatch")
+        receipt = self.attest_outbound_isolation(active_policy)
+        self.outbound_execution_receipt = receipt
+        return receipt
+
+    def _guard_outbound_execution(self) -> None:
+        """Keep policy reload and live attestation under the Docker exec lock."""
+
+        if self._outbound_policy is None:
+            super()._guard_outbound_execution()
+            return
+        if not self._outbound_lock._is_owned():
+            raise OutboundExecutionIsolationError(
+                "isolated Docker execution requires locked live authority"
+            )
+        if getattr(self, "_outbound_policy_prevalidated", False):
+            return
+        self._revalidate_and_attest_outbound_isolation_locked()
 
     def _build_init_env_args(self) -> list[str]:
         """Build -e KEY=VALUE args for injecting host env vars into init_session.
@@ -1472,6 +1713,8 @@ class DockerEnvironment(BaseEnvironment):
         These are used once during init_session() so that export -p captures
         them into the snapshot.  Subsequent execute() calls don't need -e flags.
         """
+        if getattr(self, "_outbound_policy", None) is not None:
+            return []
         exec_env: dict[str, str] = dict(self._env)
 
         explicit_forward_keys = set(self._forward_env)
@@ -1507,6 +1750,13 @@ class DockerEnvironment(BaseEnvironment):
                   timeout: int = 120,
                   stdin_data: str | None = None) -> subprocess.Popen:
         """Spawn a bash process inside the Docker container."""
+        if (
+            getattr(self, "_outbound_policy", None) is not None
+            and not self._outbound_lock._is_owned()
+        ):
+            raise OutboundExecutionIsolationError(
+                "isolated Docker execution requires locked live authority"
+            )
         assert self._container_id, "Container not started"
         cmd = [self._docker_exe, "exec"]
         if stdin_data is not None:
@@ -1541,6 +1791,10 @@ class DockerEnvironment(BaseEnvironment):
         return any(p in output for p in self._NO_CONTAINER_PATTERNS)
 
     def _recreate_container(self) -> bool:
+        with self._outbound_lock:
+            return self._recreate_container_locked()
+
+    def _recreate_container_locked(self) -> bool:
         """Recreate the container after it was removed out-of-band.
 
         Tries label-based reuse first; if no existing container is found,
@@ -1552,18 +1806,20 @@ class DockerEnvironment(BaseEnvironment):
         logger.warning(
             "Container %s appears to be gone — attempting recovery", old_id,
         )
-        self._container_id = None
+        self._set_container_identity(None)
 
         # 1. Try label-based reuse (another process may have recreated it).
         task_label = self._labels.get("hermes-task-id", "")
         profile_label = self._labels.get("hermes-profile", "")
-        existing = self._find_reusable_container(
-            task_label, profile_label, self._labels.get(_EGRESS_LABEL_KEY, "off"),
-        )
+        existing = None
+        if self._outbound_policy is None:
+            existing = self._find_reusable_container(
+                task_label, profile_label, self._labels.get(_EGRESS_LABEL_KEY, "off"),
+            )
         if existing is not None:
             cid, state = existing
             if state == "running":
-                self._container_id = cid
+                self._set_container_identity(cid)
                 logger.info("Recovery: reusing running container %s", cid[:12])
             else:
                 try:
@@ -1572,7 +1828,7 @@ class DockerEnvironment(BaseEnvironment):
                         capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=30, check=True,
                         stdin=subprocess.DEVNULL,
                     )
-                    self._container_id = cid
+                    self._set_container_identity(cid)
                     logger.info("Recovery: restarted container %s", cid[:12])
                 except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
                     logger.warning("Recovery: failed to start container %s: %s", cid[:12], e)
@@ -1586,6 +1842,10 @@ class DockerEnvironment(BaseEnvironment):
                 import uuid as _uuid
                 new_name = f"hermes-{_uuid.uuid4().hex[:8]}"
                 init_args = [] if self._image_uses_s6_init else ["--init"]
+                if self._outbound_policy is not None:
+                    self._labels[GENERATION_LABEL] = str(
+                        self._container_generation + 1
+                    )
                 label_args = []
                 for k, v in self._labels.items():
                     label_args.extend(["--label", f"{k}={v}"])
@@ -1603,7 +1863,7 @@ class DockerEnvironment(BaseEnvironment):
                     run_cmd, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=120, check=True,
                     stdin=subprocess.DEVNULL,
                 )
-                self._container_id = result.stdout.strip()
+                self._set_container_identity(result.stdout.strip())
                 self._container_name = new_name
                 logger.info(
                     "Recovery: created fresh container %s (%s)",
@@ -1616,9 +1876,32 @@ class DockerEnvironment(BaseEnvironment):
         # 3. Re-initialize session snapshot in the (re)created container.
         try:
             self._snapshot_ready = False
+            if self._outbound_policy is not None:
+                self._revalidate_and_attest_outbound_isolation_locked()
             self.init_session()
         except Exception as e:
             logger.error("Recovery: init_session failed in new container: %s", e)
+            if self._outbound_policy is not None and self._container_id:
+                rejected_id = self._container_id
+                try:
+                    subprocess.run(
+                        [self._docker_exe, "rm", "-f", rejected_id],
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=30,
+                        check=False,
+                        stdin=subprocess.DEVNULL,
+                    )
+                except (subprocess.TimeoutExpired, OSError) as cleanup_exc:
+                    logger.warning(
+                        "Recovery: failed to remove rejected isolated container %s: %s",
+                        rejected_id[:12],
+                        cleanup_exc,
+                    )
+                finally:
+                    self._set_container_identity(None)
             return False
 
         logger.info("Recovery successful — new container %s", (self._container_id or "")[:12])
@@ -1631,6 +1914,15 @@ class DockerEnvironment(BaseEnvironment):
         OOM kill, daemon restart), detect the error and recreate the container
         transparently before retrying once.
         """
+        if getattr(self, "_outbound_policy", None) is not None:
+            with self._outbound_lock:
+                self._revalidate_and_attest_outbound_isolation_locked()
+                self._outbound_policy_prevalidated = True
+                try:
+                    return super().execute(command, cwd, **kwargs)
+                finally:
+                    self._outbound_policy_prevalidated = False
+
         result = super().execute(command, cwd, **kwargs)
         if (
             result.get("returncode", 0) != 0
@@ -1811,6 +2103,13 @@ class DockerEnvironment(BaseEnvironment):
         return running or first
 
     def cleanup(self, *, force_remove: bool = False):
+        """Linearize teardown against attestation and command execution."""
+        if not hasattr(self, "_outbound_lock"):
+            self._outbound_lock = threading.RLock()
+        with self._outbound_lock:
+            return self._cleanup_locked(force_remove=force_remove)
+
+    def _cleanup_locked(self, *, force_remove: bool = False):
         """Tear down the container according to persist mode and *force_remove*.
 
         Persist-mode (``persist_across_processes=True``, the default) leaves the
@@ -1878,7 +2177,7 @@ class DockerEnvironment(BaseEnvironment):
             # No-op for the container. Drop the in-process handle so a fresh
             # __init__ will re-probe via labels (and find the running
             # container) instead of trying to reuse a stale Python reference.
-            self._container_id = None
+            self._set_container_identity(None)
             return
         else:
             should_stop = True
@@ -1919,7 +2218,7 @@ class DockerEnvironment(BaseEnvironment):
         t = threading.Thread(target=_do_cleanup, daemon=True, name=f"hermes-cleanup-{log_id}")
         t.start()
         self._cleanup_thread = t
-        self._container_id = None
+        self._set_container_identity(None)
 
         # Bind-mount dir teardown only runs when we actually removed the
         # container (the dirs are the container's filesystem state; keeping

@@ -168,6 +168,7 @@ class TestCwdHandling:
             timeout=60,
             container_config={"docker_mount_cwd_to_workspace": True},
             host_cwd="/home/user/project",
+            outbound_policy=None,
         )
 
         assert env is sentinel
